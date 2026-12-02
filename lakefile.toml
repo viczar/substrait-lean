@@ -1,0 +1,8 @@
+name = "substrait"
+defaultTargets = ["Substrait", "SubstraitProofs"]
+
+[[lean_lib]]
+name = "Substrait"
+
+[[lean_lib]]
+name = "SubstraitProofs"
