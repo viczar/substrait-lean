@@ -8,4 +8,8 @@ import SubstraitProofs.Soundness
 import SubstraitProofs.Joins
 import SubstraitProofs.Laws
 import SubstraitProofs.Examples
+import SubstraitProofs.Decimal
+import SubstraitProofs.Extensions
+import SubstraitProofs.Decomposable
+import SubstraitProofs.Floats
 import SubstraitProofs.Axioms

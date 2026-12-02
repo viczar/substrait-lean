@@ -36,6 +36,10 @@ that relies on `sorry` or `native_decide` fails the build.
 | `Substrait/Types.lean` | Type classes with outermost nullability, values, `Value.check` (membership incl. ranges of `i8`..`i64`, `date`, `DECIMAL<P,S>`, `VARCHAR<L>`) |
 | `Substrait/Expr.lean` | Literals, field references, Kleene `and`/`or`/`not`, `equal`, `lt`, `is_null`; type derivation (`MIRROR` / `DECLARED_OUTPUT`) and evaluation |
 | `Substrait/Rel.lean` | `ReadRel` (virtual table + filter), `FilterRel`, `ProjectRel`, `CrossRel`, `JoinRel` (all 12 join types, post-join filter), `SetRel` (all 8 operations), `FetchRel`, `SortRel`, `AggregateRel` (grouping sets, `count`/`count(*)`/`sum`/`min`/`max`), `ConsistentPartitionWindowRel` (`ROWS`/`RANGE` frames; `row_number`, `rank`, `dense_rank`, `first_value`, `last_value`, and the aggregates over a frame), `RelCommon.emit`; `Rel.schema` and `Rel.eval` |
+| `Substrait/Decimal.lean` | Decimal arithmetic (`add`, `subtract`, `multiply`, `divide`, `modulus`, `bitwise_*`) and rounding (`ceil`, `floor`, `round`) type derivations and runtime semantics |
+| `Substrait/Extensions.lean` | Extension nullability modes (`MIRROR`, `DECLARED_OUTPUT`, `DISCRETE`), `VARCHAR<L>` length-changing functions, and `date` / `precision_timestamp<P>` range embedding |
+| `Substrait/Decomposable.lean` | `decomposable: MANY` aggregate phase model, signed/unsigned `overflow` modes (`SILENT`, `SATURATE`, `ERROR`), and `any_value` |
+| `Substrait/Floats.lean` | Integer `round`, `Cast` failure behavior (`RETURN_NULL` vs `THROW_EXCEPTION`), and IEEE 754 `NaN`/`-0.0` ordering and equality |
 | `SubstraitProofs/Examples.lean` | Examples transcribed from the docs, checked by the kernel with `decide` |
 | `SubstraitProofs/ExprSound.lean` | Expression type soundness |
 | `SubstraitProofs/Soundness.lean` | Relation schema soundness |
@@ -44,6 +48,10 @@ that relies on `sorry` or `native_decide` fails the build.
 | `SubstraitProofs/Window.lean` | Window frame semantics |
 | `SubstraitProofs/Joins.lean` | Join properties |
 | `SubstraitProofs/Laws.lean` | Rewrite laws |
+| `SubstraitProofs/Decimal.lean` | Decimal type well-formedness, exactness, overflow bounds, and counterexamples against `functions_arithmetic_decimal.yaml` and `functions_rounding_decimal.yaml` |
+| `SubstraitProofs/Extensions.lean` | Extension nullability unsoundness proofs, `VARCHAR<L>` length violations, and exact `date` → `precision_timestamp<P>` threshold |
+| `SubstraitProofs/Decomposable.lean` | Pigeonhole impossibility proofs for signed `SATURATE`/`ERROR` `sum` and `avg`, sequential order/partition-dependence counterexamples, and positive decomposability proofs for wrapping signed `sum`, unsigned `sum`/`count`, and `any_value` |
+| `SubstraitProofs/Floats.lean` | Integer `round` overflow witnesses across `i8`..`i64`, `Cast` `RETURN_NULL` unsoundness, and IEEE 754 `NaN`/`-0.0` breakdown in `SortRel` and `SetRel` |
 | `SubstraitProofs/Axioms.lean` | Fails if any theorem uses an axiom beyond `propext`, `Classical.choice`, `Quot.sound` |
 
 ## What is proven
@@ -66,6 +74,23 @@ that relies on `sorry` or `native_decide` fails the build.
 | `range_offset_interval`, `range_offset_excludes_null`, `range_null_current` | `RANGE` `Preceding(a)` through `Following(b)` frames the values in `[v − a, v + b]` (ascending) or `[v − b, v + a]` (descending); it never reaches `null` ordering values, and a `null` current value makes it `CurrentRow`. |
 | `rows_zero_offset`, `range_zero_offset` | An offset that evaluates to zero is `CurrentRow` in both modes. |
 | `rank_peer`, `denseRank_le_rank` | Peers share `rank` and `dense_rank`; `dense_rank ≤ rank`. |
+| `addTy_wf`, `mulTy_wf`, `divTy_wf`, `modTy_wf`, `ceilTy_wf`, `roundTy_wf`, `bitwiseTy_wf` | Every extension decimal formula preserves `1 ≤ P ≤ 38 ∧ 0 ≤ S ≤ P`; `divDocTy_not_wf` shows the `scalar_functions.md` division example does not (substrait-io/substrait#1216). |
+| `add_exact_sound`, `sub_exact_sound`, `add_zero_overflows` | `add`/`subtract` are exact when `init_prec ≤ 38`, but above 38 `min_scale = 6` steals integer digits so adding `0` can overflow. |
+| `mul_exact_fits_sum`, `mul_unnecessary_scale_loss` | `P1 + P2` digits always suffice; the `+ 1` in `P1 + P2 + 1` is redundant and drops a scale digit at `19 + 19 = 38`. |
+| `divTy_int_digits`, `div_by_one_overflows` | `divide` preserves integer digits up to `P1 - S1 + S2 ≤ 32`, but `x / 1` overflows for `DECIMAL<33, 0> / DECIMAL<1, 0>`. |
+| `modTy_initPrec_le_38`, `modTy_no_borrow`, `mod_trunc_sound`, `mod_floor_unsound` | `modulus` never reaches `init_prec > 38` (borrowing branch is dead code), never overflows under `TRUNCATE`, and overflows `DECIMAL<1, 1>` under `FLOOR` (`-0.1 mod 9 = 8.9`). |
+| `ceil_sound`, `floor_sound` | `ceil` and `floor` never overflow `DECIMAL<min(P - S + 1, 38), 0>`, even at `P = 38`. |
+| `round_nearest_sound_lt_38`, `round_ceiling_unsound`, `round_nearest_overflows_38` | `round` is sound under nearest/truncate rounding when `P < 38`, overflows at `P = 38` (no `overflow` option), and overflows even at `P = 1` under directional rounding with negative `s`. |
+| `bitwise_and_nonneg_sound`, `bitwise_or_unsound`, `bitwise_xor_unsound`, `bitwise_and_signed_unsound` | Non-negative `bitwise_and` is sound; `8 \| 7 = 15`, `8 ^ 7 = 15`, and two's-complement `-9 & -8 = -16` all overflow `DECIMAL<max(P1, P2), 0>` (including at `P = 38`), with no `overflow` option. |
+| `mirror_scalar_unsound_of_null`, `mirror_agg_unsound_of_empty_null`, `declaredOutput_nonnull_unsound_of_empty_null` | `MIRROR` is unsound for any function with a `NULL`-producing option (substrait-io/substrait#990) or any aggregate returning `null` on empty input (`string_agg`); non-nullable `DECLARED_OUTPUT` is unsound for `first_value`/`last_value` (substrait-io/substrait#1336). |
+| `varcharSubstring_sound`, `varcharConcat_unsound`, `varcharRepeat_unsound`, `varcharLpad_unsound` | `substring` preserves `VARCHAR<L1>`; `concat`, `repeat`, and `lpad` violate it. |
+| `date_embeds_timestamp_iff`, `date_overflow_witnesses` | Every valid `date` fits in `precision_timestamp<P>` iff `P ≤ 7`; `9999-12-31` overflows `P = 8`, `1000-01-01` overflows `P = 9`, and `2026-01-01` overflows `P = 12`. |
+| `exactClampSum_not_decomposable`, `exactErrSum_not_decomposable`, `exactAvgSign_not_decomposable` | By pigeonhole, no finite intermediate type `Fin N` (`i64`, `i64?`, `DECIMAL?<38,S>`, `STRUCT<i64,i64>`) can decompose exact-clamped `sum`, exact-checked `sum`, or exact `avg`. |
+| `satAdd64_not_assoc`, `satFold_not_perm_invariant`, `errFold_not_perm_invariant`, `errFold_not_decomposable`, `satMul64_not_assoc`, `errProd_not_decomposable`, `avg_i64_intermediate_overflows` | Step-by-step `SATURATE`/`ERROR` folding breaks multiset invariance (`ordered: false`) and `decomposable: MANY` for `sum` and `product`; `avg([i64Max, i64Max])` overflows `STRUCT<i64,i64>` on 2 rows. |
+| `wrapSum64_decomp`, `wrapSum64_perm`, `natSatSum_decomp`, `natErrSum_decomp`, `anyValue_decomposable` | Positive classification: wrapping signed `sum`, non-negative `sum`/`count` under all three overflow modes, and `any_value` via `any1?` **are** decomposable. |
+| `intRound_overflows_all_widths`, `intRound_truncate_sound` | Integer `round(x, -1)` overflows every width `i8`..`i64` at both ends under nearest and directional rounding (no `overflow` option); only `TRUNCATE` is overflow-free. |
+| `cast_returnNull_unsound_of_required` | `Cast` with `FAILURE_BEHAVIOR_RETURN_NULL` is unsound whenever `Cast.type` is non-nullable and conversion can fail. |
+| `fpLe_not_total`, `fpLe_not_antisymm`, `insertionSort_fpLe_unsorted`, `insertionSort_notFpLt_corrupts_finites`, `fpEq_breaks_setops`, `insertionSort_fpTotalLe_sorted` | IEEE `NaN` breaks `SortRel` (even misordering finite values under `¬(y < x)`) and `SetRel`; `-0.0`/`+0.0` breaks antisymmetry; placing `NaN` above `+∞` restores `Sorted`. |
 
 ## Modeling decisions
 
@@ -110,8 +135,8 @@ The specification leaves these open; the model picks one reading.
 
 ## Not modeled
 
-Floating point, string functions, temporal and interval types, maps, lambdas,
-user-defined types, the `unbound` type, extension functions, subqueries and
+Full IEEE 754 arithmetic, full string/temporal/interval extension libraries, maps, lambdas,
+user-defined types, the `unbound` type, subqueries and
 outer references, `LateralJoinRel`, `ReferenceRel` and plan DAGs, write/DDL
 relations, physical relations other than `ConsistentPartitionWindowRel`,
 window functions inside `ProjectRel`, `percent_rank`, `cume_dist`, `ntile`,
