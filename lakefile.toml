@@ -6,3 +6,7 @@ name = "Substrait"
 
 [[lean_lib]]
 name = "SubstraitProofs"
+
+[[lean_exe]]
+name = "export-corpus"
+root = "ExportCorpus"
