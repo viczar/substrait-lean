@@ -53,6 +53,7 @@ that relies on `sorry` or `native_decide` fails the build.
 | `SubstraitProofs/Decomposable.lean` | Pigeonhole impossibility proofs for signed `SATURATE`/`ERROR` `sum` and `avg`, sequential order/partition-dependence counterexamples, and positive decomposability proofs for wrapping signed `sum`, unsigned `sum`/`count`, and `any_value` |
 | `SubstraitProofs/Floats.lean` | Integer `round` overflow witnesses across `i8`..`i64`, `Cast` `RETURN_NULL` unsoundness, and IEEE 754 `NaN`/`-0.0` breakdown in `SortRel` and `SetRel` |
 | `SubstraitProofs/Axioms.lean` | Fails if any theorem uses an axiom beyond `propext`, `Classical.choice`, `Quot.sound` |
+| `ExportCorpus.lean` | Exports ProtoJSON relation plans (`Rel.schema`), virtual-table execution plans (`Rel.eval`), decimal type-derivation vectors (`Substrait.Decimal`), and a seeded plan fuzzer |
 
 ## What is proven
 
@@ -144,3 +145,27 @@ window functions inside `ProjectRel`, `percent_rank`, `cume_dist`, `ntile`,
 deprecated integer `offset`, decimal and temporal `RANGE` offsets,
 `best_effort_filter`, read projections, clustered and custom sort directions,
 and distribution/orderedness properties.
+
+## Differential conformance testing
+
+`ExportCorpus.lean` exports standard Substrait ProtoJSON plans graded by the
+proven-sound `Rel.schema` and `Rel.eval` functions so external libraries and
+query engines can be tested without touching Lean:
+
+```bash
+# Deterministic corpus (relation schemas, decimal type derivations, and VirtualTable eval cases)
+lake exe export-corpus > conformance/corpus.json
+
+# Randomized nested plan + decimal fuzzer (valid and negative cases)
+lake exe export-corpus --fuzz 500 --seed 42 > conformance/fuzz.json
+```
+
+Runners under `conformance/`:
+
+| Runner | Target | Checks |
+| --- | --- | --- |
+| `conformance/go` | `substrait-go` | `PlanFromProto`, `RecordType()`, decimal `ResolveType` |
+| `conformance/run_python.py` | `substrait-python` | `infer_plan_schema`, `derivation_expression.evaluate` |
+| `conformance/java` | `substrait-java` (`io.substrait:core`) | `ProtoPlanConverter`, `getRecordType()`, `ScalarFunctionVariant.resolveType` |
+| `conformance/rust` | `substrait-rs` | `pbjson` + Prost round-trip, `Version`, `Urn`, `EXTENSIONS` catalog |
+| `conformance/run_eval_datafusion.py` | Apache DataFusion (`datafusion-substrait`) | End-to-end `VirtualTable` execution diff against `Rel.eval` |

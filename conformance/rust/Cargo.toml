@@ -1,0 +1,11 @@
+[package]
+name = "substrait-lean-rust-conformance"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+substrait = { version = "0.65.0", features = ["serde", "extensions", "parse", "protox"] }

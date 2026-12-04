@@ -1,5 +1,5 @@
 name = "substrait"
-defaultTargets = ["Substrait", "SubstraitProofs"]
+defaultTargets = ["Substrait", "SubstraitProofs", "export-corpus"]
 
 [[lean_lib]]
 name = "Substrait"

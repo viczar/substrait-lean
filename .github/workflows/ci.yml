@@ -19,3 +19,7 @@ jobs:
           build: true
           test: false
           lint: false
+      - name: Smoke test corpus exporter and fuzzer
+        run: |
+          lake exe export-corpus > /dev/null
+          lake exe export-corpus --fuzz 50 --seed 1 > /dev/null

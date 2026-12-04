@@ -1,2 +1,5 @@
 /.lake
 /conformance/*.json
+/conformance/java/.gradle
+/conformance/java/build
+/conformance/rust/target

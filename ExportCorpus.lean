@@ -61,6 +61,43 @@ def emitToProtoJson : Emit → Json
   | some m => Json.mkObj [("emit", Json.mkObj [("outputMapping", Json.arr (m.map toJson).toArray)])]
 
 def fieldNames (n : Nat) : List String := (List.range n).map fun i => s!"c{i}"
+partial def tyNameCount : Ty → Nat
+  | .struct fs _ => 1 + (fs.map tyNameCount).foldl (· + ·) 0
+  | _ => 1
+
+def schemaNameCount (s : Schema) : Nat :=
+  (s.map tyNameCount).foldl (· + ·) 0
+
+partial def valueToLiteralJson : Ty → Value → Json
+  | t, .null =>
+      Json.mkObj [("literal", Json.mkObj [("null", tyToProtoJson t), ("nullable", true)])]
+  | .prim .boolean n, .bool b =>
+      Json.mkObj [("literal", Json.mkObj [("boolean", b), ("nullable", n)])]
+  | .prim .i8 n, .int i =>
+      Json.mkObj [("literal", Json.mkObj [("i8", i), ("nullable", n)])]
+  | .prim .i16 n, .int i =>
+      Json.mkObj [("literal", Json.mkObj [("i16", i), ("nullable", n)])]
+  | .prim .i32 n, .int i =>
+      Json.mkObj [("literal", Json.mkObj [("i32", i), ("nullable", n)])]
+  | .prim .i64 n, .int i =>
+      Json.mkObj [("literal", Json.mkObj [("i64", toString i), ("nullable", n)])]
+  | .prim .date n, .int i =>
+      Json.mkObj [("literal", Json.mkObj [("date", i), ("nullable", n)])]
+  | .prim .string n, .str s =>
+      Json.mkObj [("literal", Json.mkObj [("string", s), ("nullable", n)])]
+  | .prim (.varchar _) n, .str s =>
+      Json.mkObj [("literal", Json.mkObj [("varChar", Json.mkObj [("value", s), ("length", s.length)]), ("nullable", n)])]
+  | t, _ =>
+      Json.mkObj [("literal", Json.mkObj [("null", tyToProtoJson t), ("nullable", true)])]
+
+partial def valueToExpectedJson : Value → Json
+  | .null => Json.null
+  | .bool b => toJson b
+  | .int i => toJson i
+  | .str s => toJson s
+  | .struct fs => Json.arr (fs.map valueToExpectedJson).toArray
+  | .list es => Json.arr (es.map valueToExpectedJson).toArray
+
 
 def scalarCall (fref : Nat) (args : List Json) (outTy : Ty) : Json :=
   Json.mkObj [("scalarFunction", Json.mkObj [
@@ -178,11 +215,18 @@ def boundsTypeStr : BoundsType → String
   | .range => "BOUNDS_TYPE_RANGE"
 
 def winFnToProtoJson (s : Schema) (sorts : List SortField) (f : WindowRelFunction) : Json :=
-  let (fref, args, outTy) :=
+  let outTy := (f.typeOf s sorts).getD (.prim .i64 true)
+  let (fref, args) :=
     match f.fn with
-    | .rowNumber => (5, #[], Ty.prim .i64 true)
-    | .aggregate (.sum e) => (4, #[Json.mkObj [("value", exprToProtoJson s e)]], Ty.prim .i64 true)
-    | _ => (5, #[], (f.typeOf s sorts).getD (.prim .i64 true))
+    | .rowNumber => (5, #[])
+    | .rank => (13, #[])
+    | .denseRank => (14, #[])
+    | .aggregate .countStar => (2, #[])
+    | .aggregate (.count e) => (11, #[Json.mkObj [("value", exprToProtoJson s e)]])
+    | .aggregate (.min e) => (3, #[Json.mkObj [("value", exprToProtoJson s e)]])
+    | .aggregate (.max e) => (12, #[Json.mkObj [("value", exprToProtoJson s e)]])
+    | .aggregate (.sum e) => (4, #[Json.mkObj [("value", exprToProtoJson s e)]])
+    | _ => (5, #[])
   Json.mkObj [
     ("functionReference", fref),
     ("arguments", Json.arr args),
@@ -192,16 +236,24 @@ def winFnToProtoJson (s : Schema) (sorts : List SortField) (f : WindowRelFunctio
     ("lowerBound", boundToProtoJson s f.lowerBound),
     ("upperBound", boundToProtoJson s f.upperBound)]
 
-partial def relToProtoJson : Rel → Json
-  | .read base flt _ emit =>
+partial def relToProtoJson (useVirtual : Bool := false) : Rel → Json
+  | .read base flt rows emit =>
+      let readSource : String × Json :=
+        if useVirtual then
+          let exprRows := rows.map fun row =>
+            let fields := (base.zip row).map fun (t, v) => valueToLiteralJson t v
+            Json.mkObj [("fields", Json.arr fields.toArray)]
+          ("virtualTable", Json.mkObj [("expressions", Json.arr exprRows.toArray)])
+        else
+          ("namedTable", Json.mkObj [("names", Json.arr #["t"])])
       let fields : List (String × Json) := [
         ("common", emitToProtoJson emit),
         ("baseSchema", Json.mkObj [
-          ("names", Json.arr ((fieldNames base.length).map toJson).toArray),
+          ("names", Json.arr ((fieldNames (schemaNameCount base)).map toJson).toArray),
           ("struct", Json.mkObj [
             ("types", Json.arr (base.map tyToProtoJson).toArray),
             ("nullability", "NULLABILITY_REQUIRED")])]),
-        ("namedTable", Json.mkObj [("names", Json.arr #["t"])])]
+        readSource]
       let fields := match flt with
         | none => fields
         | some c => fields ++ [("filter", exprToProtoJson base c)]
@@ -210,27 +262,27 @@ partial def relToProtoJson : Rel → Json
       let s := input.schema.getD []
       Json.mkObj [("filter", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("input", relToProtoJson input),
+        ("input", relToProtoJson useVirtual input),
         ("condition", exprToProtoJson s c)])]
   | .project input es emit =>
       let s := input.schema.getD []
       Json.mkObj [("project", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("input", relToProtoJson input),
+        ("input", relToProtoJson useVirtual input),
         ("expressions", Json.arr (es.map (exprToProtoJson s)).toArray)])]
   | .cross l r emit =>
       Json.mkObj [("cross", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("left", relToProtoJson l),
-        ("right", relToProtoJson r)])]
+        ("left", relToProtoJson useVirtual l),
+        ("right", relToProtoJson useVirtual r)])]
   | .join l r c post t emit =>
       let ls := l.schema.getD []
       let rs := r.schema.getD []
       let outS := t.outputSchema ls rs
       let fields : List (String × Json) := [
         ("common", emitToProtoJson emit),
-        ("left", relToProtoJson l),
-        ("right", relToProtoJson r),
+        ("left", relToProtoJson useVirtual l),
+        ("right", relToProtoJson useVirtual r),
         ("expression", exprToProtoJson (ls ++ rs) c),
         ("type", joinTypeStr t)]
       let fields := match post with
@@ -240,12 +292,12 @@ partial def relToProtoJson : Rel → Json
   | .set op p ss emit =>
       Json.mkObj [("set", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("inputs", Json.arr ((p :: ss).map relToProtoJson).toArray),
+        ("inputs", Json.arr ((p :: ss).map (relToProtoJson useVirtual)).toArray),
         ("op", setOpStr op)])]
   | .fetch input off cnt emit =>
       let fields : List (String × Json) := [
         ("common", emitToProtoJson emit),
-        ("input", relToProtoJson input),
+        ("input", relToProtoJson useVirtual input),
         ("offsetExpr", Json.mkObj [("literal", Json.mkObj [("i64", toString off), ("nullable", false)])])]
       let fields := match cnt with
         | none => fields
@@ -255,7 +307,7 @@ partial def relToProtoJson : Rel → Json
       let s := input.schema.getD []
       Json.mkObj [("sort", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("input", relToProtoJson input),
+        ("input", relToProtoJson useVirtual input),
         ("sorts", Json.arr (sorts.map fun sf => Json.mkObj [
           ("expr", exprToProtoJson s sf.expr),
           ("direction", sortDirStr sf.direction)]).toArray)])]
@@ -263,7 +315,7 @@ partial def relToProtoJson : Rel → Json
       let s := input.schema.getD []
       Json.mkObj [("aggregate", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("input", relToProtoJson input),
+        ("input", relToProtoJson useVirtual input),
         ("groupingExpressions", Json.arr (gexprs.map (exprToProtoJson s)).toArray),
         ("groupings", Json.arr (sets.map fun gs =>
           Json.mkObj [("expressionReferences", Json.arr (gs.map toJson).toArray)]).toArray),
@@ -272,15 +324,15 @@ partial def relToProtoJson : Rel → Json
       let s := input.schema.getD []
       Json.mkObj [("window", Json.mkObj [
         ("common", emitToProtoJson emit),
-        ("input", relToProtoJson input),
+        ("input", relToProtoJson useVirtual input),
         ("windowFunctions", Json.arr (fs.map (winFnToProtoJson s sorts)).toArray),
         ("partitionExpressions", Json.arr (parts.map (exprToProtoJson s)).toArray),
         ("sorts", Json.arr (sorts.map fun sf => Json.mkObj [
           ("expr", exprToProtoJson s sf.expr),
           ("direction", sortDirStr sf.direction)]).toArray)])]
 
-def planProtoJson (r : Rel) : Json :=
-  let outLen := (r.schema.map List.length).getD 1
+
+def wrapPlanJson (relJson : Json) (outNameCount : Nat) : Json :=
   Json.mkObj [
     ("version", Json.mkObj [("majorNumber", 0), ("minorNumber", 106), ("patchNumber", 0), ("producer", "substrait-lean")]),
     ("extensionUrns", Json.arr #[
@@ -300,11 +352,17 @@ def planProtoJson (r : Rel) : Json :=
       Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 1), ("functionAnchor", 9), ("name", "lt:any_any")])],
       Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 1), ("functionAnchor", 10), ("name", "is_null:any")])],
       Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 2), ("functionAnchor", 11), ("name", "count:any")])],
-      Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 3), ("functionAnchor", 12), ("name", "max:i64")])]]),
+      Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 3), ("functionAnchor", 12), ("name", "max:i64")])],
+      Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 3), ("functionAnchor", 13), ("name", "rank:")])],
+      Json.mkObj [("extensionFunction", Json.mkObj [("extensionUrnReference", 3), ("functionAnchor", 14), ("name", "dense_rank:")])]]),
     ("relations", Json.arr #[
       Json.mkObj [("root", Json.mkObj [
-        ("input", relToProtoJson r),
-        ("names", Json.arr ((fieldNames outLen).map toJson).toArray)])]])]
+        ("input", relJson),
+        ("names", Json.arr ((fieldNames outNameCount).map toJson).toArray)])]])]
+
+def planProtoJson (r : Rel) (useVirtual : Bool := false) : Json :=
+  let outNames := (r.schema.map schemaNameCount).getD 1
+  wrapPlanJson (relToProtoJson useVirtual r) outNames
 
 def relCase (name : String) (r : Rel) : Json :=
   let expected :=
@@ -316,6 +374,29 @@ def relCase (name : String) (r : Rel) : Json :=
     ("valid", r.schema.isSome),
     ("expectedSchema", expected),
     ("plan", planProtoJson r)]
+
+def rawInvalidCase (name : String) (relJson : Json) (outNames : Nat := 1) : Json :=
+  Json.mkObj [
+    ("name", name),
+    ("valid", false),
+    ("expectedSchema", Json.null),
+    ("plan", wrapPlanJson relJson outNames)]
+
+def evalCase (name : String) (ordered : Bool) (r : Rel) : Json :=
+  let expectedSchema :=
+    match r.schema with
+    | some s => Json.arr (s.map (fun t => toJson (tyShort t))).toArray
+    | none => Json.null
+  let expectedRows :=
+    match r.eval with
+    | some rows => Json.arr (rows.map fun row => Json.arr (row.map valueToExpectedJson).toArray).toArray
+    | none => Json.null
+  Json.mkObj [
+    ("name", name),
+    ("ordered", ordered),
+    ("expectedSchema", expectedSchema),
+    ("expectedRows", expectedRows),
+    ("plan", planProtoJson r true)]
 
 def decBinCase (op : String) (d1 d2 res : DecimalTy) : Json :=
   Json.mkObj [
@@ -350,7 +431,14 @@ def joinCases : List Json :=
     ("join_left_anti", .leftAnti), ("join_right_anti", .rightAnti),
     ("join_left_single", .leftSingle), ("join_right_single", .rightSingle),
     ("join_left_mark", .leftMark), ("join_right_mark", .rightMark)]
-  allTypes.map fun (nm, jt) => relCase nm (.join l r Expr.trueLit none jt)
+  (allTypes.map fun (nm, jt) => relCase nm (.join l r Expr.trueLit none jt)) ++
+  [
+    relCase "join_left_semi_post_filter" (.join l r Expr.trueLit (some (.isNull (.field 0))) .leftSemi),
+    relCase "join_right_semi_post_filter" (.join l r Expr.trueLit (some (.isNull (.field 0))) .rightSemi),
+    relCase "join_left_anti_post_filter" (.join l r Expr.trueLit (some (.isNull (.field 0))) .leftAnti),
+    relCase "join_left_mark_post_filter" (.join l r Expr.trueLit (some (.isNull (.field 1))) .leftMark),
+    relCase "join_right_mark_post_filter" (.join l r Expr.trueLit (some (.isNull (.field 1))) .rightMark)
+  ]
 
 def setCases : List Json :=
   let allOps : List (String × SetOp) := [
@@ -382,10 +470,121 @@ def emitAndWindowCases : List Json :=
   [
     relCase "project_emit_reorder" (.project (tbl [R, S]) [.field 0] (some [2, 1])),
     relCase "join_left_emit_right_only" (.join l r Expr.trueLit none .left (some [1])),
+    relCase "cross_basic" (.cross l r),
+    relCase "read_with_filter" (.read [R, N] (some (.not (.isNull (.field 1)))) []),
+    relCase "sort_mixed_dirs" (.sort (tbl [R, N]) [⟨.field 0, .ascNullsFirst⟩, ⟨.field 1, .descNullsLast⟩]),
+    relCase "fetch_offset_count" (.fetch (tbl [R, S]) 2 (some 5)),
     relCase "window_sum_and_row_number" (.window (tbl [R, R])
       [⟨.aggregate (.sum (.field 1)), .rows, .unbounded, .currentRow⟩,
        ⟨.rowNumber, .rows, .unbounded, .unbounded⟩]
-      [] [⟨.field 0, .ascNullsLast⟩])
+      [] [⟨.field 0, .ascNullsLast⟩]),
+    relCase "window_rank_and_dense_rank" (.window (tbl [R, N])
+      [⟨.rank, .rows, .unbounded, .unbounded⟩,
+       ⟨.denseRank, .rows, .unbounded, .unbounded⟩]
+      [.field 0] [⟨.field 1, .ascNullsLast⟩])
+  ]
+
+/-! ## End-to-end execution differential test cases (VirtualTable + Rel.eval) -/
+
+def evalCases : List Json :=
+  let t3vl : Rel := .read [R, .prim .boolean true] none [
+    [.int 1, .bool true],
+    [.int 2, .bool false],
+    [.int 3, .null]
+  ]
+  let tLeft : Rel := .read [R, S] none [
+    [.int 1, .str "a"],
+    [.int 2, .str "b"],
+    [.int 3, .str "c"]
+  ]
+  let tRight : Rel := .read [R, S] none [
+    [.int 1, .str "x"],
+    [.int 1, .str "y"],
+    [.int 4, .str "z"]
+  ]
+  let tRightNull : Rel := .read [N] none [[.int 1], [.null]]
+  let tLeftNull : Rel := .read [N] none [[.int 1], [.int 2], [.null]]
+  let tBagA : Rel := .read [N] none [[.int 1], [.int 1], [.int 1], [.int 2], [.null], [.null]]
+  let tBagB : Rel := .read [N] none [[.int 1], [.int 2], [.int 2], [.null]]
+  let tAgg : Rel := .read [N, R] none [
+    [.int 1, .int 10],
+    [.int 1, .int 20],
+    [.int 2, .int 30],
+    [.null, .int 40]
+  ]
+  let tEmpty : Rel := .read [R] none []
+  let tSort : Rel := .read [N, R] none [
+    [.int 2, .int 1],
+    [.null, .int 2],
+    [.int 1, .int 3],
+    [.int 2, .int 4]
+  ]
+  [
+    -- Kleene 3-valued logic filters
+    evalCase "eval_filter_kleene_and" false
+      (.filter t3vl (.and (.lit (.bool true) (.prim .boolean false)) (.field 1))),
+    evalCase "eval_filter_kleene_or" false
+      (.filter t3vl (.or (.lit (.bool true) (.prim .boolean false)) (.field 1))),
+    evalCase "eval_filter_kleene_not" false
+      (.filter t3vl (.not (.field 1))),
+    evalCase "eval_filter_is_null" false
+      (.filter t3vl (.isNull (.field 1))),
+    -- Project + Emit
+    evalCase "eval_project_emit" false
+      (.project tLeft [.eq (.field 0) (.lit (.int 1) R)] (some [2, 1])),
+    -- Cross
+    evalCase "eval_cross" false
+      (.cross (.read [R] none [[.int 1], [.int 2]]) (.read [S] none [[.str "a"], [.str "b"]])),
+    evalCase "eval_cross_empty" false
+      (.cross tLeft tEmpty),
+    -- Joins (inner, left, right, full outer, semi, anti, single, mark)
+    evalCase "eval_join_inner" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) none .inner),
+    evalCase "eval_join_left" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) none .left),
+    evalCase "eval_join_right" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) none .right),
+    evalCase "eval_join_outer" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) none .outer),
+    evalCase "eval_join_left_semi" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) none .leftSemi),
+    evalCase "eval_join_left_anti" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) none .leftAnti),
+    evalCase "eval_join_left_anti_nulls" false
+      (.join tLeftNull tRightNull (.eq (.field 0) (.field 1)) none .leftAnti),
+    evalCase "eval_join_left_mark_nulls" false
+      (.join tLeftNull tRightNull (.eq (.field 0) (.field 1)) none .leftMark),
+    evalCase "eval_join_left_post_filter" false
+      (.join tLeft tRight (.eq (.field 0) (.field 2)) (some (.isNull (.field 3))) .left),
+    -- Set operations (all 8)
+    evalCase "eval_set_union_all" false (.set .unionAll tBagA [tBagB]),
+    evalCase "eval_set_union_distinct" false (.set .unionDistinct tBagA [tBagB]),
+    evalCase "eval_set_intersection_primary" false (.set .intersectionPrimary tBagA [tBagB]),
+    evalCase "eval_set_intersection_multiset" false (.set .intersectionMultiset tBagA [tBagB]),
+    evalCase "eval_set_intersection_multiset_all" false (.set .intersectionMultisetAll tBagA [tBagB]),
+    evalCase "eval_set_minus_primary" false (.set .minusPrimary tBagA [tBagB]),
+    evalCase "eval_set_minus_primary_all" false (.set .minusPrimaryAll tBagA [tBagB]),
+    evalCase "eval_set_minus_multiset" false (.set .minusMultiset tBagA [tBagB]),
+    -- Sort & Fetch
+    evalCase "eval_sort_asc_nulls_first" true
+      (.sort tSort [⟨.field 0, .ascNullsFirst⟩, ⟨.field 1, .ascNullsLast⟩]),
+    evalCase "eval_sort_desc_nulls_last" true
+      (.sort tSort [⟨.field 0, .descNullsLast⟩, ⟨.field 1, .ascNullsLast⟩]),
+    evalCase "eval_fetch_slice" true
+      (.fetch (.sort tSort [⟨.field 1, .ascNullsLast⟩]) 1 (some 2)),
+    -- Aggregates
+    evalCase "eval_agg_group_by_nulls" false
+      (.aggregate tAgg [.field 0] [[0]] [.countStar, .sum (.field 1), .min (.field 1), .max (.field 1)]),
+    evalCase "eval_agg_global_empty" false
+      (.aggregate tEmpty [] [] [.countStar, .sum (.field 0)]),
+    evalCase "eval_agg_rollup" false
+      (.aggregate tAgg [.field 0] [[0], []] [.countStar, .sum (.field 1)]),
+    -- Window
+    evalCase "eval_window_rows_sum_and_rn" false
+      (.window tAgg
+        [⟨.aggregate (.sum (.field 1)), .rows, .unbounded, .currentRow⟩,
+         ⟨.rowNumber, .rows, .unbounded, .unbounded⟩]
+        [.field 0] [⟨.field 1, .ascNullsLast⟩])
   ]
 
 def decimalCases : List Json := [
@@ -533,7 +732,7 @@ partial def genRel (depth : Nat) : RngM Rel := do
     let flt ← if (← randNat 3) == 0 then some <$> randPred s else pure none
     let em ← randEmit s.length
     return .read s flt [] em
-  match ← randNat 8 with
+  match ← randNat 9 with
   | 0 => -- Filter
       let inp ← genRel (depth - 1)
       let s := inp.schema.getD []
@@ -562,7 +761,7 @@ partial def genRel (depth : Nat) : RngM Rel := do
       let jt := allJoinTypes[← randNat allJoinTypes.size]!
       let cond ← randPred (ls ++ rs)
       let outS := jt.outputSchema ls rs
-      let post ← if (← randNat 3) == 0 then some <$> randPred outS else pure none
+      let post ← if (← randBool) then some <$> randPred outS else pure none
       let em ← randEmit outS.length
       return .join l r cond post jt em
   | 4 => -- Set (same-nullability or mixed-nullability)
@@ -594,6 +793,23 @@ partial def genRel (depth : Nat) : RngM Rel := do
         sfs := sfs ++ [⟨.field i, d⟩]
       let em ← randEmit s.length
       return .sort inp sfs em
+  | 7 => -- Window
+      let inp ← genRel (depth - 1)
+      let s := inp.schema.getD []
+      if s.isEmpty then return inp
+      let sortIdx ← randNat s.length
+      let dir := allSortDirs[← randNat allSortDirs.size]!
+      let parts ← if ← randBool then pure [Expr.field (← randNat s.length)] else pure []
+      let fn : WindowFn :=
+        match ← randNat 4, randI64Idx s with
+        | 0, _ => .rowNumber
+        | 1, _ => .rank
+        | 2, _ => .denseRank
+        | _, some idx => .aggregate (.sum (.field idx))
+        | _, none => .rowNumber
+      let wf : WindowRelFunction := ⟨fn, .rows, .unbounded, .currentRow⟩
+      let em ← randEmit (s.length + 1)
+      return .window inp [wf] parts [⟨.field sortIdx, dir⟩] em
   | _ => -- Aggregate (with grouping sets, rollup, distinct, measures, emit)
       let inp ← genRel (depth - 1)
       let s := inp.schema.getD []
@@ -620,19 +836,58 @@ partial def genRel (depth : Nat) : RngM Rel := do
       let em ← randEmit outLen
       return .aggregate inp gexprs sets ms em
 
-def genInvalidRel : RngM (String × Rel) := do
+def genInvalidCase (idx : Nat) : RngM Json := do
   let s ← randSchema
   let base := Rel.read s none []
-  match ← randNat 4 with
-  | 0 => -- emit index out of bounds
-      return ("invalid_emit_oob", .read s none [] (some [s.length + 2]))
-  | 1 => -- aggregate with unused grouping expression
-      return ("invalid_agg_unused_gexpr", .aggregate base [.field 0] [] [.countStar])
-  | 2 => -- aggregate with out-of-range grouping reference
-      return ("invalid_agg_ref_oob", .aggregate base [.field 0] [[3]] [.countStar])
-  | _ => -- aggregate with zero output columns
-      return ("invalid_agg_zero_cols", .aggregate base [] [] [])
-
+  match ← randNat 10 with
+  | 0 => -- emit index out of bounds on Read/Project/Join
+      let r : Rel :=
+        match ← randNat 3 with
+        | 0 => .read s none [] (some [s.length + 2])
+        | 1 => .project base [.field 0] (some [s.length + 1])
+        | _ => .join base (Rel.read [R] none []) Expr.trueLit none .leftSemi (some [s.length])
+      return relCase s!"fuzz_{idx}_invalid_emit_oob" r
+  | 1 => -- negative emit index (raw ProtoJSON since Lean Emit uses Nat)
+      let relJson := Json.mkObj [("read", Json.mkObj [
+        ("common", Json.mkObj [("emit", Json.mkObj [("outputMapping", Json.arr #[toJson (-1 : Int)])])]),
+        ("baseSchema", Json.mkObj [
+          ("names", Json.arr ((fieldNames (schemaNameCount s)).map toJson).toArray),
+          ("struct", Json.mkObj [
+            ("types", Json.arr (s.map tyToProtoJson).toArray),
+            ("nullability", "NULLABILITY_REQUIRED")])]),
+        ("namedTable", Json.mkObj [("names", Json.arr #["t"])])])]
+      return rawInvalidCase s!"fuzz_{idx}_invalid_emit_neg" relJson
+  | 2 => -- aggregate with unused grouping expression
+      return relCase s!"fuzz_{idx}_invalid_agg_unused_gexpr"
+        (.aggregate base [.field 0] [] [.countStar])
+  | 3 => -- aggregate with out-of-range grouping reference
+      return relCase s!"fuzz_{idx}_invalid_agg_ref_oob"
+        (.aggregate base [.field 0] [[3]] [.countStar])
+  | 4 => -- aggregate with zero output columns
+      return relCase s!"fuzz_{idx}_invalid_agg_zero_cols"
+        (.aggregate base [] [] [])
+  | 5 => -- Filter or Project with out-of-bounds field reference
+      let r : Rel :=
+        if ← randBool then .filter base (.isNull (.field (s.length + 1)))
+        else .project base [.field (s.length + 1)]
+      return relCase s!"fuzz_{idx}_invalid_field_ref_oob" r
+  | 6 => -- Join condition referencing out-of-bounds field
+      let r2 := Rel.read [R] none []
+      return relCase s!"fuzz_{idx}_invalid_join_cond_oob"
+        (.join base r2 (.isNull (.field (s.length + 2))) none .inner)
+  | 7 => -- PostJoinFilter referencing right-side field on LEFT_SEMI (OOB for output schema)
+      let r2 := Rel.read [R, S] none []
+      return relCase s!"fuzz_{idx}_invalid_post_join_oob"
+        (.join base r2 Expr.trueLit (some (.isNull (.field s.length))) .leftSemi)
+  | 8 => -- SetRel with mismatched column counts
+      let r2 := Rel.read (s ++ [R]) none []
+      return relCase s!"fuzz_{idx}_invalid_set_arity"
+        (.set .unionAll base [r2])
+  | _ => -- SetRel with incompatible column types (i64 vs string)
+      let r1 := Rel.read [R] none []
+      let r2 := Rel.read [S] none []
+      return relCase s!"fuzz_{idx}_invalid_set_type"
+        (.set .unionAll r1 [r2])
 def genDecimalCase : RngM Json := do
   let p1 := (← randNat 38) + 1
   let s1 ← randNat (p1 + 1)
@@ -661,9 +916,8 @@ where
     let mut rcs : List Json := []
     let mut dcs : List Json := []
     for i in [:n] do
-      if i % 10 == 9 then
-        let (tag, r) ← genInvalidRel
-        rcs := rcs ++ [relCase s!"fuzz_{i}_{tag}" r]
+      if i % 5 == 4 then
+        rcs := rcs ++ [← genInvalidCase i]
       else
         let depth := (← randNat 3) + 1
         let r ← genRel depth
@@ -692,5 +946,6 @@ def main (args : List String) : IO Unit := do
         ("source", "substrait-lean"),
         ("relationCases", Json.arr (ExportCorpus.setCases ++ ExportCorpus.joinCases ++
           ExportCorpus.aggCases ++ ExportCorpus.emitAndWindowCases).toArray),
-        ("decimalCases", Json.arr ExportCorpus.decimalCases.toArray)]
+        ("decimalCases", Json.arr ExportCorpus.decimalCases.toArray),
+        ("evalCases", Json.arr ExportCorpus.evalCases.toArray)]
       IO.println root.pretty
